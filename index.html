@@ -40,32 +40,11 @@
       transition: opacity 0.25s ease;
     }
 
-    #status {
-      font-size: 18px;
-    }
-
-    #sub-status {
-      font-size: 13px;
-      color: #aaa;
-    }
-
-    #bar {
-      width: 300px;
-      max-width: 90vw;
-      height: 18px;
-      border: 2px solid #fff;
-      background: #000;
-    }
-
-    #fill {
-      width: 0%;
-      height: 100%;
-      background: #fff;
-    }
-
-    #pct {
-      font-size: 14px;
-    }
+    #status { font-size: 18px; }
+    #sub-status { font-size: 13px; color: #aaa; }
+    #bar { width: 300px; max-width: 90vw; height: 18px; border: 2px solid #fff; background: #000; }
+    #fill { width: 0%; height: 100%; background: #fff; }
+    #pct { font-size: 14px; }
 
     canvas#canvas {
       display: block;
@@ -77,7 +56,6 @@
     }
   </style>
 
-  <!-- Track AudioContext instances and gate game start until unlocked by click. -->
   <script>
     (function setupAudioGate() {
       const trackedContexts = new Set();
@@ -100,9 +78,7 @@
 
       function tryResumeContext(ctx) {
         if (!ctx || typeof ctx.resume !== 'function') return Promise.resolve();
-        if (ctx.state === 'suspended') {
-          return ctx.resume().catch(() => {});
-        }
+        if (ctx.state === 'suspended') return ctx.resume().catch(() => {});
         return Promise.resolve();
       }
 
@@ -110,16 +86,13 @@
         const WrappedAudioContext = function (...args) {
           const ctx = new NativeAudioContext(...args);
           trackedContexts.add(ctx);
-
           if (typeof ctx.addEventListener === 'function') {
             ctx.addEventListener('statechange', () => {
               if (ctx.state === 'running') window.__audioUnlocked = true;
             });
           }
-
           return ctx;
         };
-
         WrappedAudioContext.prototype = NativeAudioContext.prototype;
         Object.setPrototypeOf(WrappedAudioContext, NativeAudioContext);
         window.AudioContext = WrappedAudioContext;
@@ -129,87 +102,20 @@
       async function resumeAllAudio() {
         const promises = [];
         trackedContexts.forEach((ctx) => promises.push(tryResumeContext(ctx)));
-
-        if (window.SDL2 && window.SDL2.audioContext) {
-          promises.push(tryResumeContext(window.SDL2.audioContext));
-        }
+        if (window.SDL2 && window.SDL2.audioContext) promises.push(tryResumeContext(window.SDL2.audioContext));
         if (window.AL && window.AL.contexts) {
           Object.values(window.AL.contexts).forEach((alCtx) => {
             if (alCtx && alCtx.audioCtx) promises.push(tryResumeContext(alCtx.audioCtx));
           });
         }
-
         await Promise.all(promises);
         if (anyContextReady()) window.__audioUnlocked = true;
       }
 
       window.__resumeGameAudio = resumeAllAudio;
-
-      // Keep the browser's native rAF timing; a separate 60 Hz fixed-step accumulator
-      // below is used to prevent 120 Hz displays from accelerating updates.
-      const origRequestAnimationFrame = window.requestAnimationFrame.bind(window);
-      const cappedRafCallbacks = new Map();
-      let nextCappedId = 1;
-      let lastCappedTime = null;
-      let frameAccumulator = 0;
-      const FRAME_INTERVAL = 1000 / 60;
-
-      window.requestAnimationFrame = function (cb) {
-        if (document.hidden) {
-          const id = nextCappedId++;
-          cappedRafCallbacks.set(id, cb);
-          if (cappedRafCallbacks.size === 1) {
-            queueMicrotask(() => flushCappedRafCallbacks(performance.now()));
-          }
-          return id;
-        }
-
-        const id = nextCappedId++;
-        function scheduledFrame(now) {
-          cappedRafCallbacks.delete(id);
-
-          if (lastCappedTime === null) {
-            lastCappedTime = now;
-          }
-
-          frameAccumulator += Math.min(now - lastCappedTime, 250);
-          lastCappedTime = now;
-
-          if (frameAccumulator >= FRAME_INTERVAL) {
-            frameAccumulator -= FRAME_INTERVAL;
-            try {
-              cb(now);
-            } catch (err) {
-              console.error(err);
-            }
-          } else {
-            origRequestAnimationFrame(scheduledFrame);
-          }
-        }
-
-        cappedRafCallbacks.set(id, scheduledFrame);
-        origRequestAnimationFrame(scheduledFrame);
-        return id;
-      };
-
-      function flushCappedRafCallbacks(now) {
-        if (document.hidden) {
-          const batch = Array.from(cappedRafCallbacks.values());
-          cappedRafCallbacks.clear();
-          batch.forEach((cb) => {
-            try { cb(now); } catch (err) { console.error(err); }
-          });
-          if (cappedRafCallbacks.size === 0) {
-            queueMicrotask(() => flushCappedRafCallbacks(performance.now()));
-          }
-        }
-      }
-
-      const origCancelAnimationFrame = window.cancelAnimationFrame.bind(window);
-      window.cancelAnimationFrame = function (id) {
-        cappedRafCallbacks.delete(id);
-        return origCancelAnimationFrame(id);
-      };
+      document.addEventListener('visibilitychange', () => {
+        if (window.__audioUnlocked) resumeAllAudio();
+      });
 
       window.addEventListener('pointerdown', async () => {
         await resumeAllAudio();
@@ -301,14 +207,7 @@
     ];
 
     const SAVE_FILE_PATTERNS = [
-      /^file0$/i,
-      /^file8$/i,
-      /^file9$/i,
-      /^undertale\.ini$/i,
-      /^config\.ini$/i,
-      /\.sav$/i,
-      /\.save$/i,
-      /\.ini$/i
+      /^file0$/i, /^file8$/i, /^file9$/i, /^undertale\.ini$/i, /^config\.ini$/i, /\.sav$/i, /\.save$/i, /\.ini$/i
     ];
 
     function isSaveFile(name) {
@@ -363,26 +262,14 @@
       const argvTable = new Uint32Array(argvPtrs.length + 1);
       argvPtrs.forEach((ptr, idx) => { argvTable[idx] = ptr; });
       argvTable[argvPtrs.length] = 0;
-
-      return instance.ccall(
-        'startRunner',
-        'number',
-        ['number', 'array'],
-        [args.length, new Uint8Array(argvTable.buffer)],
-        { async: true }
-      );
+      return instance.ccall('startRunner', 'number', ['number', 'array'], [args.length, new Uint8Array(argvTable.buffer)], { async: true });
     }
 
     function bindButterscotchInputs(instance) {
       window.addEventListener('keydown', (e) => {
         if (window.__resumeGameAudio) window.__resumeGameAudio();
-
-        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', ' '].includes(e.key)) {
-          e.preventDefault();
-        }
-        if (typeof instance._onKeyDown === 'function') {
-          instance._onKeyDown(e.keyCode || e.which);
-        }
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', ' '].includes(e.key)) e.preventDefault();
+        if (typeof instance._onKeyDown === 'function') instance._onKeyDown(e.keyCode || e.which);
       }, { capture: true });
 
       window.addEventListener('keyup', (e) => {
@@ -392,9 +279,10 @@
       canvas.addEventListener('mousemove', (e) => {
         if (typeof instance._onMouseMove === 'function') {
           const rect = canvas.getBoundingClientRect();
-          const x = Math.round(((e.clientX - rect.left) / rect.width) * canvas.width);
-          const y = Math.round(((e.clientY - rect.top) / rect.height) * canvas.height);
-          instance._onMouseMove(x, y);
+          instance._onMouseMove(
+            Math.round(((e.clientX - rect.left) / rect.width) * canvas.width),
+            Math.round(((e.clientY - rect.top) / rect.height) * canvas.height)
+          );
         }
       }, { passive: true });
 
@@ -419,32 +307,25 @@
 
       const total = 1 + OGG_FILES.length;
       let done = 0;
-
       setProgress(2, 'Loading...', 'data.win');
       const dataWinResult = await fetchFreshBytes('./game/data.win');
       if (!dataWinResult.ok || !dataWinResult.bytes || dataWinResult.bytes.length === 0) {
         throw new Error(`Missing or empty ./game/data.win (${dataWinResult.status})`);
       }
       await writeToOpfs(gameDir, 'data.win', dataWinResult.bytes);
-
       done++;
       setProgress((done / total) * 100, 'Loading...', `${done} / ${total}`);
 
       const BATCH_SIZE = 64;
       for (let i = 0; i < OGG_FILES.length; i += BATCH_SIZE) {
         const batch = OGG_FILES.slice(i, i + BATCH_SIZE);
-        await Promise.all(
-          batch.map(async (name) => {
-            const oggResult = await fetchFreshBytes(`./game/${name}`);
-            if (oggResult.ok && oggResult.bytes) {
-              await writeToOpfs(gameDir, name, oggResult.bytes);
-            }
-            done++;
-            setProgress((done / total) * 100, 'Loading...', `${done} / ${total}`);
-          })
-        );
+        await Promise.all(batch.map(async (name) => {
+          const oggResult = await fetchFreshBytes(`./game/${name}`);
+          if (oggResult.ok && oggResult.bytes) await writeToOpfs(gameDir, name, oggResult.bytes);
+          done++;
+          setProgress((done / total) * 100, 'Loading...', `${done} / ${total}`);
+        }));
       }
-
       setProgress(100, 'Click to start', 'Paused until click');
     }
 
@@ -467,24 +348,20 @@
 
         if (typeof instance._mountOpfs === 'function') await instance._mountOpfs();
 
-        // Fixed 60 Hz game loop. The browser rAF wrapper above uses elapsed-time
-        // accumulation so movement remains tied to real elapsed time, not frame count.
+        // Emscripten signature is (mode, value): mode 0 is setTimeout, value is
+        // its integer-millisecond interval. 17 ms keeps updates near 60 Hz.
         if (typeof instance._emscripten_set_main_loop_timing === 'function') {
-          instance._emscripten_set_main_loop_timing(1000 / 60, 1);
+          instance._emscripten_set_main_loop_timing(0, 17);
         }
 
         bindButterscotchInputs(instance);
-
         await waitForClickToStart();
 
         overlayEl.classList.add('fade-out');
         setTimeout(() => { overlayEl.style.display = 'none'; }, 250);
-
         window.focus();
         canvas.focus();
-
         if (window.__resumeGameAudio) await window.__resumeGameAudio();
-
         await callStartRunnerWithArgs(instance, ['/butterscotch/game/data.win']);
       } catch (err) {
         showError(err);
