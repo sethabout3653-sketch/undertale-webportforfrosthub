@@ -77,9 +77,9 @@
     }
   </style>
 
-  <!-- Track AudioContext instances, gate game loop until unlocked by click, and run at uncapped max FPS -->
+  <!-- Track AudioContext instances and gate game start until unlocked by click. -->
   <script>
-    (function setupAudioAndMaxFpsGate() {
+    (function setupAudioGate() {
       const trackedContexts = new Set();
       const NativeAudioContext = window.AudioContext || window.webkitAudioContext;
 
@@ -92,7 +92,6 @@
       }
 
       function anyContextReady() {
-        if (trackedContexts.size === 0) return false;
         for (const ctx of trackedContexts) {
           if (isContextReady(ctx)) return true;
         }
@@ -114,9 +113,7 @@
 
           if (typeof ctx.addEventListener === 'function') {
             ctx.addEventListener('statechange', () => {
-              if (ctx.state === 'running') {
-                window.__audioUnlocked = true;
-              }
+              if (ctx.state === 'running') window.__audioUnlocked = true;
             });
           }
 
@@ -126,9 +123,7 @@
         WrappedAudioContext.prototype = NativeAudioContext.prototype;
         Object.setPrototypeOf(WrappedAudioContext, NativeAudioContext);
         window.AudioContext = WrappedAudioContext;
-        if (window.webkitAudioContext) {
-          window.webkitAudioContext = WrappedAudioContext;
-        }
+        if (window.webkitAudioContext) window.webkitAudioContext = WrappedAudioContext;
       }
 
       async function resumeAllAudio() {
@@ -140,71 +135,82 @@
         }
         if (window.AL && window.AL.contexts) {
           Object.values(window.AL.contexts).forEach((alCtx) => {
-            if (alCtx && alCtx.audioCtx) {
-              promises.push(tryResumeContext(alCtx.audioCtx));
-            }
+            if (alCtx && alCtx.audioCtx) promises.push(tryResumeContext(alCtx.audioCtx));
           });
         }
 
         await Promise.all(promises);
-        if (anyContextReady()) {
-          window.__audioUnlocked = true;
-        }
+        if (anyContextReady()) window.__audioUnlocked = true;
       }
 
       window.__resumeGameAudio = resumeAllAudio;
 
-      // Uncapped native display refresh rate in foreground + zero-delay MessageChannel pump in background
+      // Keep the browser's native rAF timing; a separate 60 Hz fixed-step accumulator
+      // below is used to prevent 120 Hz displays from accelerating updates.
       const origRequestAnimationFrame = window.requestAnimationFrame.bind(window);
-      const channel = new MessageChannel();
-      const bgCallbacks = new Map();
-      let nextBgId = 1;
-
-      channel.port1.onmessage = () => {
-        if (bgCallbacks.size === 0) return;
-        const batch = Array.from(bgCallbacks.entries());
-        bgCallbacks.clear();
-        const now = performance.now();
-        for (const [, cb] of batch) {
-          try {
-            cb(now);
-          } catch (e) {
-            console.error(e);
-          }
-        }
-      };
+      const cappedRafCallbacks = new Map();
+      let nextCappedId = 1;
+      let lastCappedTime = null;
+      let frameAccumulator = 0;
+      const FRAME_INTERVAL = 1000 / 60;
 
       window.requestAnimationFrame = function (cb) {
         if (document.hidden) {
-          const id = nextBgId++;
-          bgCallbacks.set(id, cb);
-          if (bgCallbacks.size === 1) {
-            channel.port2.postMessage(null);
+          const id = nextCappedId++;
+          cappedRafCallbacks.set(id, cb);
+          if (cappedRafCallbacks.size === 1) {
+            queueMicrotask(() => flushCappedRafCallbacks(performance.now()));
           }
           return id;
         }
-        return origRequestAnimationFrame(cb);
+
+        const id = nextCappedId++;
+        function scheduledFrame(now) {
+          cappedRafCallbacks.delete(id);
+
+          if (lastCappedTime === null) {
+            lastCappedTime = now;
+          }
+
+          frameAccumulator += Math.min(now - lastCappedTime, 250);
+          lastCappedTime = now;
+
+          if (frameAccumulator >= FRAME_INTERVAL) {
+            frameAccumulator -= FRAME_INTERVAL;
+            try {
+              cb(now);
+            } catch (err) {
+              console.error(err);
+            }
+          } else {
+            origRequestAnimationFrame(scheduledFrame);
+          }
+        }
+
+        cappedRafCallbacks.set(id, scheduledFrame);
+        origRequestAnimationFrame(scheduledFrame);
+        return id;
       };
+
+      function flushCappedRafCallbacks(now) {
+        if (document.hidden) {
+          const batch = Array.from(cappedRafCallbacks.values());
+          cappedRafCallbacks.clear();
+          batch.forEach((cb) => {
+            try { cb(now); } catch (err) { console.error(err); }
+          });
+          if (cappedRafCallbacks.size === 0) {
+            queueMicrotask(() => flushCappedRafCallbacks(performance.now()));
+          }
+        }
+      }
 
       const origCancelAnimationFrame = window.cancelAnimationFrame.bind(window);
       window.cancelAnimationFrame = function (id) {
-        bgCallbacks.delete(id);
+        cappedRafCallbacks.delete(id);
         return origCancelAnimationFrame(id);
       };
 
-      document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && bgCallbacks.size > 0) {
-          const batch = Array.from(bgCallbacks.values());
-          bgCallbacks.clear();
-          batch.forEach((cb) => origRequestAnimationFrame(cb));
-        }
-
-        if (window.__audioUnlocked) {
-          resumeAllAudio();
-        }
-      });
-
-      // Pause/gate game start until user clicks
       window.addEventListener('pointerdown', async () => {
         await resumeAllAudio();
         if (window.__waitingForClickStart && typeof window.__onClickToStart === 'function') {
@@ -294,7 +300,6 @@
       "snd_jingle.ogg", "snd_mushroomdance.ogg", "snd_save.ogg", "snd_sonar.ogg"
     ];
 
-    // Save files in OPFS that should be preserved across game file updates
     const SAVE_FILE_PATTERNS = [
       /^file0$/i,
       /^file8$/i,
@@ -333,7 +338,6 @@
       await writable.close();
     }
 
-    // Clear stale game assets in OPFS while keeping player save files intact
     async function clearStaleGameFiles(gameDir) {
       if (typeof gameDir.entries !== 'function') return;
       const removals = [];
@@ -345,14 +349,11 @@
       await Promise.all(removals);
     }
 
-    // Fetch fresh asset bypassing HTTP/browser cache so updated files on disk are always used
     async function fetchFreshBytes(url) {
       const sep = url.includes('?') ? '&' : '?';
       const bustUrl = `${url}${sep}_t=${Date.now()}_${Math.random().toString(36).slice(2)}`;
       const res = await fetch(bustUrl, { cache: 'no-store' });
-      if (!res.ok) {
-        return { ok: false, status: res.status, bytes: null };
-      }
+      if (!res.ok) return { ok: false, status: res.status, bytes: null };
       const bytes = new Uint8Array(await res.arrayBuffer());
       return { ok: true, status: res.status, bytes };
     }
@@ -385,9 +386,7 @@
       }, { capture: true });
 
       window.addEventListener('keyup', (e) => {
-        if (typeof instance._onKeyUp === 'function') {
-          instance._onKeyUp(e.keyCode || e.which);
-        }
+        if (typeof instance._onKeyUp === 'function') instance._onKeyUp(e.keyCode || e.which);
       }, { capture: true });
 
       canvas.addEventListener('mousemove', (e) => {
@@ -403,15 +402,11 @@
         if (window.__resumeGameAudio) window.__resumeGameAudio();
         window.focus();
         canvas.focus();
-        if (typeof instance._onMouseDown === 'function') {
-          instance._onMouseDown(e.button);
-        }
+        if (typeof instance._onMouseDown === 'function') instance._onMouseDown(e.button);
       });
 
       window.addEventListener('mouseup', (e) => {
-        if (typeof instance._onMouseUp === 'function') {
-          instance._onMouseUp(e.button);
-        }
+        if (typeof instance._onMouseUp === 'function') instance._onMouseUp(e.button);
       });
     }
 
@@ -445,11 +440,7 @@
               await writeToOpfs(gameDir, name, oggResult.bytes);
             }
             done++;
-            setProgress(
-              (done / total) * 100,
-              'Loading...',
-              `${done} / ${total}`
-            );
+            setProgress((done / total) * 100, 'Loading...', `${done} / ${total}`);
           })
         );
       }
@@ -461,9 +452,7 @@
       return new Promise((resolve) => {
         window.__waitingForClickStart = true;
         window.__onClickToStart = async () => {
-          if (window.__resumeGameAudio) {
-            await window.__resumeGameAudio();
-          }
+          if (window.__resumeGameAudio) await window.__resumeGameAudio();
           resolve();
         };
       });
@@ -476,13 +465,12 @@
           locateFile: (path) => `./${path}?_t=${Date.now()}`
         });
 
-        if (typeof instance._mountOpfs === 'function') {
-          await instance._mountOpfs();
-        }
+        if (typeof instance._mountOpfs === 'function') await instance._mountOpfs();
 
-        // Force Emscripten main loop to run at full uncapped VSync/rAF rate
+        // Fixed 60 Hz game loop. The browser rAF wrapper above uses elapsed-time
+        // accumulation so movement remains tied to real elapsed time, not frame count.
         if (typeof instance._emscripten_set_main_loop_timing === 'function') {
-          instance._emscripten_set_main_loop_timing(0, 1);
+          instance._emscripten_set_main_loop_timing(1000 / 60, 1);
         }
 
         bindButterscotchInputs(instance);
@@ -490,16 +478,12 @@
         await waitForClickToStart();
 
         overlayEl.classList.add('fade-out');
-        setTimeout(() => {
-          overlayEl.style.display = 'none';
-        }, 250);
+        setTimeout(() => { overlayEl.style.display = 'none'; }, 250);
 
         window.focus();
         canvas.focus();
 
-        if (window.__resumeGameAudio) {
-          await window.__resumeGameAudio();
-        }
+        if (window.__resumeGameAudio) await window.__resumeGameAudio();
 
         await callStartRunnerWithArgs(instance, ['/butterscotch/game/data.win']);
       } catch (err) {
