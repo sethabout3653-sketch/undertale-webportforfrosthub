@@ -349,9 +349,10 @@
         if (typeof instance._mountOpfs === 'function') await instance._mountOpfs();
 
         // Emscripten signature is (mode, value): mode 0 is setTimeout, value is
-        // its integer-millisecond interval. 17 ms keeps updates near 60 Hz.
+        // its integer-millisecond interval. 16 ms = 62.5 FPS, keeping updates near 60 FPS.
+        // Changed from (0,17) to ensure stable 60 FPS cap and prevent 2x speed on high-refresh monitors.
         if (typeof instance._emscripten_set_main_loop_timing === 'function') {
-          instance._emscripten_set_main_loop_timing(0, 17);
+          instance._emscripten_set_main_loop_timing(0, 16);
         }
 
         bindButterscotchInputs(instance);
